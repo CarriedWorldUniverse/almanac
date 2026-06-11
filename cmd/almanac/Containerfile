@@ -1,0 +1,24 @@
+# almanac container — tiny static Go binary on scratch.
+# Build from the almanac repo root:
+#   podman build -f cmd/almanac/Containerfile -t almanac:dev .
+#   podman save almanac:dev | sudo k3s ctr images import -
+#
+# almanac's sqlite backend is the pure-Go ncruces/go-sqlite3 (WASM), so the
+# binary builds with CGO_ENABLED=0 and runs on scratch — no libc needed.
+#
+# Runtime config via env (see cmd/almanac/main.go):
+#   ALMANAC_GRPC_ADDR, ALMANAC_DB, ALMANAC_ORG_SEED,
+#   ALMANAC_TLS_CERT, ALMANAC_TLS_KEY, ALMANAC_TLS_CA, ALMANAC_DEV_INSECURE
+FROM docker.io/library/golang:1.26 AS build
+ENV GOTOOLCHAIN=auto
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/almanac ./cmd/almanac
+
+FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/almanac /almanac
+EXPOSE 8083
+ENTRYPOINT ["/almanac"]
