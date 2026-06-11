@@ -23,7 +23,9 @@ type Config struct {
 	DBPath string
 	// SeedSource resolves an org's base seed (used to derive per-secret keys).
 	// When nil, New installs an EnvSeedSource backed by ALMANAC_ORG_SEED (the
-	// single-org dev case). See crypto.go / seed.go for the herald-backed TODO.
+	// single-org dev case) and fails closed if that seed is missing/invalid
+	// without the ALMANAC_DEV_INSECURE=1 opt-in. See crypto.go / seed.go for
+	// the herald-backed TODO.
 	SeedSource SeedSource
 }
 
@@ -57,7 +59,15 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 
 	seeds := cfg.SeedSource
 	if seeds == nil {
-		seeds = NewEnvSeedSource()
+		// Fail-closed: with no explicit SeedSource, derive one from the
+		// environment. A missing/invalid ALMANAC_ORG_SEED without the dev
+		// opt-in is fatal here — almanac never boots with a default seed.
+		envSeeds, err := NewEnvSeedSource()
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		seeds = envSeeds
 	}
 
 	return &Service{

@@ -2,6 +2,8 @@ package almanac
 
 import (
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -151,5 +153,136 @@ func TestPurgeOrg_Store(t *testing.T) {
 	sec, _ := svc.ListSecrets(ctx, "")
 	if len(cfg) != 0 || len(sec) != 0 {
 		t.Fatalf("after purge: %d config, %d secrets", len(cfg), len(sec))
+	}
+}
+
+// auditCount returns the number of audit_log rows for (org, event) optionally
+// filtered to a specific path ("" = any path).
+func auditCount(t *testing.T, svc *Service, org, event, path string) int {
+	t.Helper()
+	var n int
+	var err error
+	if path == "" {
+		err = svc.db.QueryRow(
+			`SELECT COUNT(*) FROM audit_log WHERE org=? AND event=?`, org, event).Scan(&n)
+	} else {
+		err = svc.db.QueryRow(
+			`SELECT COUNT(*) FROM audit_log WHERE org=? AND event=? AND path=?`,
+			org, event, path).Scan(&n)
+	}
+	if err != nil {
+		t.Fatalf("auditCount: %v", err)
+	}
+	return n
+}
+
+// I1: SetSecret must commit its write and audit row atomically. After N
+// concurrent SetSecret on the same path, the secret round-trips cleanly, the
+// version reflects every commit, and the secret.set audit count matches the
+// number of successful writes (no torn write-without-audit or vice versa).
+func TestSetSecret_Transactional_Concurrent(t *testing.T) {
+	svc := newTestService(t)
+	ctx := authCtx("keel", "cw")
+
+	const n = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if _, err := svc.SetSecret(ctx, "keel/tok", fmt.Sprintf("v-%d", i)); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent SetSecret: %v", err)
+	}
+
+	// The secret still decrypts to some valid written value.
+	got, err := svc.GetSecret(ctx, "keel/tok")
+	if err != nil {
+		t.Fatalf("GetSecret after concurrent writes: %v", err)
+	}
+	if got.Value == "" {
+		t.Fatal("secret value empty after concurrent writes")
+	}
+
+	// Exactly one row exists, and its version equals the number of writes.
+	metas, err := svc.ListSecrets(ctx, "keel/tok")
+	if err != nil {
+		t.Fatalf("ListSecrets: %v", err)
+	}
+	if len(metas) != 1 {
+		t.Fatalf("want 1 secret row, got %d", len(metas))
+	}
+	if metas[0].Version != n {
+		t.Fatalf("version = %d, want %d (one bump per committed write)", metas[0].Version, n)
+	}
+
+	// One audit row per write — write and audit committed together.
+	if c := auditCount(t, svc, "cw", "secret.set", "keel/tok"); c != n {
+		t.Fatalf("secret.set audit rows = %d, want %d (audit must commit with the write)", c, n)
+	}
+}
+
+// I3: ResolveConfig with includeSecrets must leave an audit trail naming each
+// decrypted secret path (secure-reads emit events), just as GetSecret does.
+func TestResolveConfig_AuditsDecryptedSecrets(t *testing.T) {
+	svc := newTestService(t)
+	ctx := authCtx("keel", "cw")
+
+	_, _ = svc.SetConfig(ctx, "keel/prod/provider", "ollama")
+	_, _ = svc.SetSecret(ctx, "_global/api_key", "global-key")
+	_, _ = svc.SetSecret(ctx, "keel/token", "svc-token")
+	_, _ = svc.SetSecret(ctx, "keel/prod/db_password", "env-pw")
+
+	before := auditCount(t, svc, "cw", "secret.read", "")
+
+	items, err := svc.ResolveConfig(ctx, "keel", "prod", true)
+	if err != nil {
+		t.Fatalf("ResolveConfig+secrets: %v", err)
+	}
+
+	// Collect the source paths of the secrets that came back.
+	var gotSecret bool
+	for _, it := range items {
+		if it.IsSecret {
+			gotSecret = true
+		}
+	}
+	if !gotSecret {
+		t.Fatal("expected at least one secret in resolve result")
+	}
+
+	// An audit row must name each decrypted secret's stored path.
+	for _, p := range []string{"_global/api_key", "keel/token", "keel/prod/db_password"} {
+		if c := auditCount(t, svc, "cw", "secret.read", p); c < 1 {
+			t.Fatalf("no secret.read audit row for resolved path %q", p)
+		}
+	}
+
+	// And the total count grew by the number of decrypted secrets.
+	after := auditCount(t, svc, "cw", "secret.read", "")
+	if after-before < 3 {
+		t.Fatalf("secret.read audit rows grew by %d, want >=3", after-before)
+	}
+}
+
+// I3: a resolve WITHOUT secrets writes no secret.read rows.
+func TestResolveConfig_NoSecrets_NoSecretAudit(t *testing.T) {
+	svc := newTestService(t)
+	ctx := authCtx("keel", "cw")
+	_, _ = svc.SetSecret(ctx, "keel/token", "svc-token")
+
+	before := auditCount(t, svc, "cw", "secret.read", "")
+	if _, err := svc.ResolveConfig(ctx, "keel", "prod", false); err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if after := auditCount(t, svc, "cw", "secret.read", ""); after != before {
+		t.Fatalf("resolve without secrets wrote %d secret.read rows", after-before)
 	}
 }

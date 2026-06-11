@@ -38,6 +38,13 @@ type SecretMeta struct {
 	Writer    string
 }
 
+// writeTxOpts forces read-modify-write transactions to begin as IMMEDIATE
+// (write-locking) transactions. With the ncruces sqlite driver a serializable
+// isolation level maps to BEGIN IMMEDIATE, so concurrent writers serialize on
+// the write lock (honouring the DSN's _busy_timeout) instead of deferring the
+// lock acquisition and failing with "database is locked" on upgrade.
+var writeTxOpts = &sql.TxOptions{Isolation: sql.LevelSerializable}
+
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }
 
 // normalizePath trims surrounding slashes and whitespace and rejects empties.
@@ -66,7 +73,7 @@ func (s *Service) SetConfig(ctx context.Context, path, value string) (*ConfigIte
 	}
 	now := nowRFC3339()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, writeTxOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -211,16 +218,22 @@ func (s *Service) SetSecret(ctx context.Context, path, plaintext string) (*Secre
 	sealedB64 := base64.StdEncoding.EncodeToString(env)
 	keyRefB64 := base64.StdEncoding.EncodeToString(keyRef[:])
 
+	tx, err := s.db.BeginTx(ctx, writeTxOpts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var version int64
 	var createdAt string
-	err = s.db.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT version, created_at FROM secret_items WHERE org = ? AND path = ?`,
 		claims.Org, p).Scan(&version, &createdAt)
 	switch {
 	case err == sql.ErrNoRows:
 		version = 1
 		createdAt = now
-		if _, err := s.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO secret_items (org, path, sealed_value_b64, keyref_b64, version, created_at, updated_at, writer)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			claims.Org, p, sealedB64, keyRefB64, version, createdAt, now, claims.Sub); err != nil {
@@ -230,14 +243,17 @@ func (s *Service) SetSecret(ctx context.Context, path, plaintext string) (*Secre
 		return nil, err
 	default:
 		version++
-		if _, err := s.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`UPDATE secret_items SET sealed_value_b64 = ?, keyref_b64 = ?, version = ?, updated_at = ?, writer = ?
 			 WHERE org = ? AND path = ?`,
 			sealedB64, keyRefB64, version, now, claims.Sub, claims.Org, p); err != nil {
 			return nil, err
 		}
 	}
-	s.audit(ctx, claims, "secret.set", p, "ok", "")
+	s.auditTx(ctx, tx, claims, "secret.set", p, "ok", "")
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &SecretMeta{
 		Path: p, Version: version, CreatedAt: createdAt, UpdatedAt: now, Writer: claims.Sub,
 	}, nil
@@ -267,7 +283,7 @@ func (s *Service) GetSecret(ctx context.Context, path string) (*ConfigItem, erro
 	if err != nil {
 		return nil, err
 	}
-	env, err := base64.StdEncoding.DecodeString(sealedB64)
+	sealedBytes, err := base64.StdEncoding.DecodeString(sealedB64)
 	if err != nil {
 		return nil, fmt.Errorf("almanac: GetSecret: decode envelope: %w", err)
 	}
@@ -275,7 +291,7 @@ func (s *Service) GetSecret(ctx context.Context, path string) (*ConfigItem, erro
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrNoSeed, err)
 	}
-	plaintext, err := openSecret(seed, claims.Org, p, env)
+	plaintext, err := openSecret(seed, claims.Org, p, sealedBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -421,26 +437,35 @@ func (s *Service) ResolveConfig(ctx context.Context, service, env string, includ
 			if err != nil {
 				return nil, err
 			}
+			if len(metas) == 0 {
+				continue
+			}
 			seed, err := s.seeds.OrgSeed(ctx, claims.Org)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %v", ErrNoSeed, err)
 			}
+
+			// Batch-fetch every sealed value for this layer in one query
+			// (avoids the per-secret N+1 round-trip).
+			sealedByPath, err := s.sealedValues(ctx, claims.Org, metas)
+			if err != nil {
+				return nil, err
+			}
+
 			secItems := make([]ConfigItem, 0, len(metas))
 			for _, m := range metas {
-				var sealedB64 string
-				if err := s.db.QueryRowContext(ctx,
-					`SELECT sealed_value_b64 FROM secret_items WHERE org = ? AND path = ?`,
-					claims.Org, m.Path).Scan(&sealedB64); err != nil {
-					return nil, err
+				sealedBytes, ok := sealedByPath[m.Path]
+				if !ok {
+					// Row vanished between ListSecrets and the batch fetch.
+					return nil, ErrNotFound
 				}
-				env, err := base64.StdEncoding.DecodeString(sealedB64)
+				pt, err := openSecret(seed, claims.Org, m.Path, sealedBytes)
 				if err != nil {
 					return nil, err
 				}
-				pt, err := openSecret(seed, claims.Org, m.Path, env)
-				if err != nil {
-					return nil, err
-				}
+				// Secure-read: every decrypted secret leaves an audit row
+				// naming the accessed path (spec §3), matching GetSecret.
+				s.audit(ctx, claims, "secret.read", m.Path, "ok", "resolve")
 				secItems = append(secItems, ConfigItem{
 					Path: m.Path, Value: string(pt), Version: m.Version,
 					CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
@@ -492,6 +517,43 @@ func (s *Service) queryByPrefix(ctx context.Context, table, cols, org, prefix st
 		"SELECT "+cols+" FROM "+table+
 			` WHERE org = ? AND (path = ? OR path LIKE ? ESCAPE '\') ORDER BY path`,
 		org, prefix, esc+`/%`)
+}
+
+// sealedValues fetches and base64-decodes the sealed envelopes for the given
+// secret metas in a single org-scoped query (IN (...)), returning path→bytes.
+// This replaces the per-secret N+1 fetch in ResolveConfig.
+func (s *Service) sealedValues(ctx context.Context, org string, metas []SecretMeta) (map[string][]byte, error) {
+	if len(metas) == 0 {
+		return map[string][]byte{}, nil
+	}
+	placeholders := make([]string, len(metas))
+	args := make([]any, 0, len(metas)+1)
+	args = append(args, org)
+	for i, m := range metas {
+		placeholders[i] = "?"
+		args = append(args, m.Path)
+	}
+	q := `SELECT path, sealed_value_b64 FROM secret_items WHERE org = ? AND path IN (` +
+		strings.Join(placeholders, ",") + `)`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string][]byte, len(metas))
+	for rows.Next() {
+		var path, sealedB64 string
+		if err := rows.Scan(&path, &sealedB64); err != nil {
+			return nil, err
+		}
+		sealedBytes, err := base64.StdEncoding.DecodeString(sealedB64)
+		if err != nil {
+			return nil, fmt.Errorf("almanac: decode sealed envelope for %q: %w", path, err)
+		}
+		out[path] = sealedBytes
+	}
+	return out, rows.Err()
 }
 
 // --- audit ---

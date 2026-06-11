@@ -2,8 +2,10 @@ package almanac
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"log"
 	"os"
 )
 
@@ -29,23 +31,64 @@ type SeedSource interface {
 }
 
 // EnvSeedSource serves a single seed (from ALMANAC_ORG_SEED, base64) for every
-// org. Suitable for the single-org dev/deploy case only. If ALMANAC_ORG_SEED is
-// unset it falls back to a fixed dev seed so insecure-mode local runs work;
-// production must set it (and should prefer DBSeedSource or the herald path).
+// org. Suitable for the single-org dev/deploy case only. Production must set
+// ALMANAC_ORG_SEED (and should prefer DBSeedSource or the herald path).
 type EnvSeedSource struct {
 	seed []byte
 }
 
-// NewEnvSeedSource reads ALMANAC_ORG_SEED (base64). Empty/unset → a fixed,
-// clearly-non-secret dev seed.
-func NewEnvSeedSource() *EnvSeedSource {
+// NewEnvSeedSource reads ALMANAC_ORG_SEED (base64) and builds a fail-closed env
+// seed source.
+//
+// Behaviour:
+//
+//   - A valid, non-empty seed → use it.
+//   - No / empty / invalid seed, WITHOUT the explicit dev opt-in
+//     (ALMANAC_DEV_INSECURE=1, the same gate cmd/almanac uses for mTLS) →
+//     ERROR. A production boot never derives secret keys from a default; an
+//     absent or malformed seed is fatal, never a usable key.
+//   - No / empty seed WITH ALMANAC_DEV_INSECURE=1 → a freshly-generated random
+//     ephemeral dev seed, logged loudly. The seed lives only for this process,
+//     so secrets sealed under it are not portable — exactly the property we
+//     want for a clearly-non-production run.
+func NewEnvSeedSource() (*EnvSeedSource, error) {
 	if v := os.Getenv("ALMANAC_ORG_SEED"); v != "" {
-		if b, err := base64.StdEncoding.DecodeString(v); err == nil && len(b) > 0 {
-			return &EnvSeedSource{seed: b}
+		b, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			if devInsecure() {
+				return newEphemeralDevSeed()
+			}
+			return nil, fmt.Errorf("almanac: ALMANAC_ORG_SEED is not valid base64: %w (set a valid seed, or ALMANAC_DEV_INSECURE=1 for local dev)", err)
 		}
+		if len(b) == 0 {
+			if devInsecure() {
+				return newEphemeralDevSeed()
+			}
+			return nil, fmt.Errorf("almanac: ALMANAC_ORG_SEED decodes to an empty seed (set a valid seed, or ALMANAC_DEV_INSECURE=1 for local dev)")
+		}
+		return &EnvSeedSource{seed: b}, nil
 	}
-	// Fixed dev seed — NOT secret. Production sets ALMANAC_ORG_SEED.
-	return &EnvSeedSource{seed: []byte("almanac-dev-seed-not-for-production-use")}
+
+	// No seed configured.
+	if devInsecure() {
+		return newEphemeralDevSeed()
+	}
+	return nil, fmt.Errorf("almanac: ALMANAC_ORG_SEED is required (set it, or ALMANAC_DEV_INSECURE=1 for local dev)")
+}
+
+// devInsecure reports whether the explicit local-dev opt-in is set. It mirrors
+// the gate cmd/almanac/main.go uses to allow running without mTLS.
+func devInsecure() bool { return os.Getenv("ALMANAC_DEV_INSECURE") == "1" }
+
+// newEphemeralDevSeed mints a random, process-lifetime-only dev seed and logs
+// loudly. Only reachable under ALMANAC_DEV_INSECURE=1.
+func newEphemeralDevSeed() (*EnvSeedSource, error) {
+	seed := make([]byte, 32)
+	if _, err := rand.Read(seed); err != nil {
+		return nil, fmt.Errorf("almanac: generate ephemeral dev seed: %w", err)
+	}
+	log.Printf("almanac: ALMANAC_DEV_INSECURE=1 and no ALMANAC_ORG_SEED — using a RANDOM EPHEMERAL dev seed (secrets are NOT recoverable across restarts; dev only)")
+	return &EnvSeedSource{seed: seed}, nil
 }
 
 // OrgSeed returns the configured seed for any org.
