@@ -86,7 +86,13 @@ func (s *Service) SetConfig(ctx context.Context, path, value string) (*ConfigIte
 		claims.Org, p).Scan(&version, &createdAt)
 	switch {
 	case err == sql.ErrNoRows:
-		version = 1
+		// history is append-only and survives delete: a re-created path must
+		// continue its version sequence, not collide with old history rows
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(MAX(version), 0) + 1 FROM config_history WHERE org = ? AND path = ?`,
+			claims.Org, p).Scan(&version); err != nil {
+			return nil, err
+		}
 		createdAt = now
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO config_items (org, path, value, is_secret, version, created_at, updated_at, writer)

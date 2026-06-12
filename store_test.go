@@ -286,3 +286,27 @@ func TestResolveConfig_NoSecrets_NoSecretAudit(t *testing.T) {
 		t.Fatalf("resolve without secrets wrote %d secret.read rows", after-before)
 	}
 }
+
+func TestConfig_RecreateAfterDelete_ContinuesVersions(t *testing.T) {
+	svc := newTestService(t)
+	ctx := authCtx("keel", "cw")
+
+	if _, err := svc.SetConfig(ctx, "keel/recreate", "v1"); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	if _, err := svc.SetConfig(ctx, "keel/recreate", "v2"); err != nil {
+		t.Fatalf("SetConfig 2: %v", err)
+	}
+	if err := svc.DeleteConfig(ctx, "keel/recreate"); err != nil {
+		t.Fatalf("DeleteConfig: %v", err)
+	}
+	// history is append-only; a re-created path must continue the sequence,
+	// not collide with the surviving history rows
+	it, err := svc.SetConfig(ctx, "keel/recreate", "v3")
+	if err != nil {
+		t.Fatalf("SetConfig after delete: %v", err)
+	}
+	if it.Version != 3 {
+		t.Fatalf("recreated version = %d, want 3", it.Version)
+	}
+}
